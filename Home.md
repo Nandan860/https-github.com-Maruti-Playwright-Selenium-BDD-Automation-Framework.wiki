@@ -1,5 +1,3 @@
-Welcome to the https-github.com-Maruti-Playwright-Selenium-BDD-Automation-Framework wiki!
-
 <html>
 <body>
 <!--StartFragment--><html><head></head><body><h1>📚 Framework Wiki — Home</h1>

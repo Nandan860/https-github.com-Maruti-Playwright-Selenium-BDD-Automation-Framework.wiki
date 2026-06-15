@@ -1,153 +1,278 @@
-<html>
-<body>
-<!--StartFragment--><html><head></head><body><h1>🏗️ Framework Architecture</h1>
-<h2>Overview</h2>
-<p>This framework is built around a <strong>layered, engine-agnostic architecture</strong>. Each layer has a single responsibility. Layers communicate downward only — a step definition calls a page object, which calls the driver abstraction, which calls the actual browser or API. No layer skips another.</p>
-<pre><code>┌─────────────────────────────────────────────────────────┐
-│                   FEATURE FILES (.feature)               │  ← Business language (Gherkin)
-│           Written by QA / BA — no Java required         │
-└──────────────────────────┬──────────────────────────────┘
-                           │
-┌──────────────────────────▼──────────────────────────────┐
-│              STEP DEFINITIONS  (steps/)                  │  ← Glue layer
-│    Maps Gherkin sentences to Java method calls          │
-│    One class per feature domain (Login, Payment, API…)  │
-└──────┬─────────────────┬──────────────────┬─────────────┘
-       │                 │                  │
-┌──────▼──────┐  ┌───────▼──────┐  ┌───────▼──────────────┐
-│  PAGE OBJECTS│  │  API CLIENT  │  │     DB CLIENT         │
-│  (pages/)   │  │  (ApiClient) │  │   (DBClient)          │
-│  BasePage   │  │  REST Assured│  │   HikariCP + JDBC     │
-└──────┬──────┘  └──────────────┘  └───────────────────────┘
-       │
-┌──────▼──────────────────────────────────────────────────┐
-│                  DRIVER FACTORY                          │  ← Engine abstraction
-│    DriverFactory.init()  →  thread-local storage        │
-│    Selenium WebDriver  OR  Playwright Page              │
-└──────┬──────────────────────────┬───────────────────────┘
-       │                          │
-┌──────▼──────┐          ┌────────▼────────┐
-│  SELENIUM   │          │   PLAYWRIGHT    │
-│  Chrome     │          │   Chromium      │
-│  Firefox    │          │   WebKit        │
-│  Edge       │          │   Firefox-PW    │
-│  Remote Grid│          └─────────────────┘
-└─────────────┘
+# ✍️ How to Add New Test Cases
 
-┌─────────────────────────────────────────────────────────┐
-│                  CROSS-CUTTING CONCERNS                  │
-│  ConfigManager · RetryAnalyzer · ScreenshotUtil         │
-│  ExcelReader · BrokenLinkChecker · Log4j2 · Allure      │
-└─────────────────────────────────────────────────────────┘
-</code></pre>
-<hr>
-<h2>Component Breakdown</h2>
-<h3>1. ConfigManager</h3>
-<p><strong>Location:</strong> <code>src/main/java/com/framework/config/ConfigManager.java</code></p>
-<p>The single source of truth for all configuration. It resolves values in this priority order:</p>
-<pre><code>System Property (-Dbrowser=firefox)
-        ↓
-Environment Variable (BROWSER=firefox)
-        ↓
-Properties file (config/dev.properties)
-        ↓
-Hardcoded default
-</code></pre>
-<p>This makes the framework equally runnable from a developer's IDE, the command line, and a GitHub Actions pipeline without changing any code.</p>
-<hr>
-<h3>2. DriverFactory</h3>
-<p><strong>Location:</strong> <code>src/main/java/com/framework/driver/DriverFactory.java</code></p>
-<p>Manages browser lifecycle. Key decisions made here:</p>
-<ul>
-<li><strong>Thread-local storage</strong> (<code>ThreadLocal&lt;WebDriver&gt;</code>) ensures each parallel test thread gets its own independent browser instance — no shared state, no flakiness from cross-thread interference.</li>
-<li><strong>Engine switch</strong> is resolved from config at runtime. The rest of the framework doesn't know or care which engine is running.</li>
-<li><strong>Playwright</strong> is initialised as a full stack: <code>Playwright → Browser → BrowserContext → Page</code>. This allows cookie isolation, download handling, and multi-tab scenarios per thread.</li>
-</ul>
-<pre><code>DriverFactory.init()
-    ├── engine=selenium → ChromeDriver / FirefoxDriver / EdgeDriver / RemoteWebDriver
-    └── engine=playwright → Playwright → Browser (Chromium/WebKit/Firefox) → BrowserContext → Page
-</code></pre>
-<hr>
-<h3>3. BasePage</h3>
-<p><strong>Location:</strong> <code>src/main/java/com/framework/driver/BasePage.java</code></p>
-<p>All Page Object classes extend <code>BasePage</code>. It provides:</p>
-<ul>
-<li>Explicit wait wrappers (<code>waitForVisible</code>, <code>waitForClickable</code>)</li>
-<li>Safe interaction methods (<code>click</code>, <code>type</code>, <code>getText</code>)</li>
-<li>Screenshot capability</li>
-</ul>
-<p><strong>Why explicit waits only?</strong> Implicit waits interact badly with <code>ExpectedConditions</code> and can mask real timing issues. All waits here are explicit and intentional.</p>
-<hr>
-<h3>4. ApiClient</h3>
-<p><strong>Location:</strong> <code>src/main/java/com/framework/api/ApiClient.java</code></p>
-<p>A thin REST Assured wrapper. Design decisions:</p>
-<ul>
-<li>Each <code>ApiClient</code> instance is scoped to <strong>one base URL</strong> — for multi-service architectures, create multiple instances.</li>
-<li>The <code>RequestSpecification</code> is built once in the constructor and reused — no repeated configuration per call.</li>
-<li><code>assertStatus()</code> gives a clean failure message including the response body, removing guesswork when a test fails.</li>
-</ul>
-<hr>
-<h3>5. DBClient</h3>
-<p><strong>Location:</strong> <code>src/main/java/com/framework/db/DBClient.java</code></p>
-<p>Two singleton instances — <code>DBClient.source()</code> and <code>DBClient.target()</code> — each backed by a separate HikariCP pool. Key features:</p>
-<ul>
-<li><strong><code>query()</code></strong> returns <code>List&lt;Map&lt;String, Object&gt;&gt;</code> — each row is a column-name-to-value map. No ORM overhead; works for any schema.</li>
-<li><strong><code>compareWith()</code></strong> performs a full table diff between source and target databases, returning human-readable discrepancy strings. Ideal for ETL/migration validation.</li>
-<li>Pools are lazily initialised — the DB connection is only established when a DB test actually runs.</li>
-</ul>
-<hr>
-<h3>6. Cross-Cutting Utilities</h3>
+This guide walks through adding a new test from scratch for each of the three test types supported by the framework: **UI**, **API**, and **Database**. Follow the steps in order — each builds on the previous.
 
-Utility | Responsibility
--- | --
-RetryAnalyzer | Determines whether a failed test should be retried
-RetryListener | Automatically wires RetryAnalyzer to every test via TestNG annotation transformer
-ScreenshotUtil | Captures screenshot from either Selenium or Playwright and attaches it to Allure
-ExcelReader | Reads .xlsx test data sheets as List<Map<String, String>>
-BrokenLinkChecker | Concurrently checks all page links and images via HTTP HEAD requests
+---
 
+## Adding a UI Test (End-to-End)
 
-<hr>
-<h2>Data Flow: End-to-End Payment Test</h2>
-<p>To make the architecture concrete, here is the exact call chain for a credit card payment test:</p>
-<pre><code>Feature file: "When the user submits a payment of £500 to ACME using card 4111..."
-       ↓
-CreditCardSteps.submitPayment()
-       ↓
-CreditCardPage.enterCardNumber() → BasePage.type(By.id("card-number"), "4111...")
-       ↓
-DriverFactory.getDriver().findElement(...).sendKeys(...)   [Selenium]
-OR
-DriverFactory.getPage().fill("#card-number", "4111...")    [Playwright]
-       ↓
-CreditCardSteps: then validates via ApiClient.get("/transactions/{ref}")
-       ↓
-REST Assured → HTTP GET → parse JSON → assertThat(status).isEqualTo("COMPLETED")
-</code></pre>
-<hr>
-<h2>Parallel Execution Model</h2>
-<p>TestNG controls thread count via <code>testng.xml</code> <code>parallel="methods"</code> and <code>thread-count</code>. Each thread:</p>
-<ol>
-<li>Gets its own browser via <code>ThreadLocal</code> in <code>DriverFactory</code></li>
-<li>Gets its own Cucumber scenario context</li>
-<li>Reports independently to Allure</li>
-</ol>
-<p>No <code>synchronized</code> blocks needed in test code — the ThreadLocal pattern handles isolation completely.</p>
-<hr>
-<h2>CI/CD Integration (GitHub Actions)</h2>
-<pre><code>Push / PR to main
-       ↓
-GitHub Actions triggers workflow
-       ↓
-Matrix strategy: [chrome, firefox, edge] × [ubuntu, windows, macos]
-       ↓
-docker-compose up (PostgreSQL source + target)
-       ↓
-mvn clean test -Dheadless=true -Dbrowser=${{ matrix.browser }}
-       ↓
-Allure results uploaded as artifact
-       ↓
-(Optional) Allure GitHub Pages deployment
-</code></pre></body></html><!--EndFragment-->
-</body>
-</html>
+### Step 1 — Write the Feature File
+
+Create a new `.feature` file under `src/test/resources/features/`.
+
+**Naming convention:** `<domain>_<scenario>.feature` — e.g., `account_balance.feature`
+
+```gherkin
+@ui @banking
+Feature: Account Balance Display
+
+  Background:
+    Given the user navigates to the banking portal
+    And the user logs in with username "testuser" and password "Pass@123"
+
+  Scenario: Verify account balance is displayed correctly
+    When the user navigates to the account summary page
+    Then the account balance should be displayed
+    And the balance should match the value from the API
+
+  Scenario Outline: Verify balance for multiple account types
+    When the user selects account type "<accountType>"
+    Then the balance for "<accountType>" should be greater than 0
+
+    Examples:
+      | accountType |
+      | Savings     |
+      | Current     |
+      | Credit      |
+```
+
+**Rules for feature files:**
+- Always add a `@ui` tag — this is how `Hooks.java` knows to initialise a browser
+- Add a domain tag (e.g., `@banking`, `@payments`) for selective execution
+- Keep steps in plain English; avoid technical language in Gherkin
+
+---
+
+### Step 2 — Create the Page Object
+
+Create a new class in `src/test/java/com/framework/pages/` that extends `BasePage`.
+
+```java
+package com.framework.pages;
+
+import com.framework.driver.BasePage;
+import org.openqa.selenium.By;
+
+public class AccountSummaryPage extends BasePage {
+
+    // Locators — all private, all in one place
+    private static final By BALANCE_LABEL    = By.id("account-balance");
+    private static final By ACCOUNT_TYPE_DDL = By.id("account-type-selector");
+    private static final By BALANCE_VALUE    = By.cssSelector(".balance-amount");
+
+    public boolean isBalanceDisplayed() {
+        return isDisplayed(BALANCE_LABEL);
+    }
+
+    public String getBalanceText() {
+        return getText(BALANCE_VALUE);
+    }
+
+    public void selectAccountType(String type) {
+        new org.openqa.selenium.support.ui.Select(
+            waitForVisible(ACCOUNT_TYPE_DDL)
+        ).selectByVisibleText(type);
+    }
+}
+```
+
+**Rules for Page Objects:**
+- One class per screen/component
+- All `By` locators are `private static final` at the top of the class
+- Methods represent **user actions** or **assertions** — not raw Selenium calls
+- Never use `Thread.sleep()` — use the inherited wait helpers from `BasePage`
+
+---
+
+### Step 3 — Write the Step Definitions
+
+Create a new step definition class in `src/test/java/com/framework/steps/`.
+
+```java
+package com.framework.steps;
+
+import com.framework.api.ApiClient;
+import com.framework.pages.AccountSummaryPage;
+import io.cucumber.java.en.*;
+import io.restassured.response.Response;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+public class AccountBalanceSteps {
+
+    private final AccountSummaryPage page = new AccountSummaryPage();
+    private final ApiClient api = new ApiClient("api.base.url");
+
+    @When("the user navigates to the account summary page")
+    public void navigateToAccountSummary() {
+        // Navigation handled by URL or a menu click on the page
+        page.goTo(ConfigManager.get("app.url") + "/accounts/summary");
+    }
+
+    @Then("the account balance should be displayed")
+    public void verifyBalanceDisplayed() {
+        assertThat(page.isBalanceDisplayed())
+            .as("Account balance label should be visible")
+            .isTrue();
+    }
+
+    @Then("the balance should match the value from the API")
+    public void verifyBalanceMatchesApi() {
+        String uiBalance = page.getBalanceText().replace("£", "").trim();
+        Response r = api.get("/accounts/balance");
+        String apiBalance = r.jsonPath().getString("balance");
+        assertThat(uiBalance)
+            .as("UI balance should match API balance")
+            .isEqualTo(apiBalance);
+    }
+
+    @When("the user selects account type {string}")
+    public void selectAccountType(String type) {
+        page.selectAccountType(type);
+    }
+
+    @Then("the balance for {string} should be greater than 0")
+    public void verifyBalancePositive(String accountType) {
+        String raw = page.getBalanceText().replaceAll("[^0-9.]", "");
+        double balance = Double.parseDouble(raw);
+        assertThat(balance)
+            .as("Balance for " + accountType)
+            .isGreaterThan(0.0);
+    }
+}
+```
+
+**Rules for Step Definitions:**
+- One step definition class per feature domain — do not mix Payment steps and Account steps in one file
+- Step text must exactly match the Gherkin — copy-paste, don't retype
+- Instantiate page objects as instance fields, not in `@Before` hooks (Cucumber creates one instance per scenario run)
+- Use AssertJ's `.as("description")` on every assertion — it makes failure messages human-readable
+
+---
+
+### Step 4 — Register in testng.xml (if needed)
+
+If you want the new test in a specific suite, add the tag to `src/test/resources/config/testng.xml`:
+
+```xml
+<parameter name="cucumber.filter.tags" value="@banking"/>
+```
+
+Or run it ad hoc:
+```bash
+mvn clean test -Dcucumber.filter.tags="@banking"
+```
+
+---
+
+## Adding an API Test
+
+No page object needed. Add to an existing steps file or create a new one.
+
+### Step 1 — Feature File
+
+```gherkin
+@api @accounts
+Feature: Account API Validation
+
+  Scenario: GET account returns 200 with correct content type
+    When the user sends a GET request to "/api/v1/accounts/12345"
+    Then the response status should be 200
+    And the response header "Content-Type" should be "application/json"
+    And the response field "accountId" should equal "12345"
+
+  Scenario: POST with invalid body returns 400
+    When the user sends a POST request to "/api/v1/accounts" with body:
+      """
+      { "accountType": "" }
+      """
+    Then the response status should be 400
+    And the response body should contain "accountType is required"
+```
+
+All the step definitions for the steps above already exist in `ApiSteps.java` — **you do not need to write new step code** for standard HTTP operations. Just write the feature file.
+
+---
+
+## Adding a Database Validation Test
+
+### Step 1 — Feature File
+
+```gherkin
+@db @etl
+Feature: ETL Migration Validation — Accounts Table
+
+  Scenario: All account records are migrated from legacy to new platform
+    Given the ETL migration for "accounts" has completed
+    When the QA engineer compares the accounts table between source and target
+    Then no discrepancies should be found
+    And the total record count should match between source and target
+```
+
+### Step 2 — Step Definitions
+
+```java
+package com.framework.steps;
+
+import com.framework.db.DBClient;
+import io.cucumber.java.en.*;
+
+import java.util.List;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+public class EtlValidationSteps {
+
+    private List<String> discrepancies;
+
+    @Given("the ETL migration for {string} has completed")
+    public void verifyMigrationComplete(String tableName) {
+        Object count = DBClient.target().queryScalar(
+            "SELECT COUNT(*) FROM " + tableName);
+        assertThat(((Number) count).longValue())
+            .as("Target table " + tableName + " should have records")
+            .isGreaterThan(0);
+    }
+
+    @When("the QA engineer compares the accounts table between source and target")
+    public void compareAccountsTables() {
+        discrepancies = DBClient.source().compareWith(
+            DBClient.target(),
+            "accounts",
+            "account_id",                          // primary key column
+            "account_type", "status", "balance"    // columns to compare
+        );
+    }
+
+    @Then("no discrepancies should be found")
+    public void assertNoDiscrepancies() {
+        assertThat(discrepancies)
+            .as("ETL discrepancies:\n" + String.join("\n", discrepancies))
+            .isEmpty();
+    }
+
+    @Then("the total record count should match between source and target")
+    public void assertRecordCountsMatch() {
+        long srcCount = ((Number) DBClient.source()
+            .queryScalar("SELECT COUNT(*) FROM accounts")).longValue();
+        long tgtCount = ((Number) DBClient.target()
+            .queryScalar("SELECT COUNT(*) FROM accounts")).longValue();
+        assertThat(tgtCount)
+            .as("Target account count should match source")
+            .isEqualTo(srcCount);
+    }
+}
+```
+
+---
+
+## Checklist Before Raising a PR
+
+- [ ] Feature file uses correct tags (`@ui`, `@api`, `@db`)
+- [ ] Page object extends `BasePage` and uses only inherited wait methods
+- [ ] All `By` locators are `private static final` in the page class
+- [ ] Step definition class has one domain responsibility
+- [ ] Every `assertThat()` call has an `.as("description")`
+- [ ] No `Thread.sleep()` anywhere
+- [ ] No hardcoded URLs, credentials, or test data — all in config or Excel
+- [ ] Ran locally and passed before pushing
